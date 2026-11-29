@@ -1,0 +1,9 @@
+# User/runtime overrides for the ESP32 build.
+#
+# `.cargo/config.toml` includes this file so each developer can set a local
+# `ESPFLASH_PORT` without editing the tracked runner. Keep it tracked (even if
+# empty) so a fresh clone resolves the include.
+#
+# Example:
+# [env]
+# ESPFLASH_PORT = "/dev/ttyUSB0"

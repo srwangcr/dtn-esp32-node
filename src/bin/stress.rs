@@ -1,9 +1,8 @@
 use dtn_core::bpsec::BibVerifier;
 use dtn_core::cla::reliable::{ArqState, ReliableSerialCla, RxEvent};
 use dtn_core::cla::serial::SerialFraming;
-use dtn_core::processor::fragmentation::ReassemblySlot;
 use dtn_core::processor::pipeline::{IngestionPipeline, RouteDecision};
-use dtn_core::routing::interval_tree::{CgrIntervalTree, ContactInterval};
+use dtn_core::routing::cgr::{Contact, ContactGraph};
 use dtn_core::storage::outbound::OutboundBundleQueue;
 use dtn_core::storage::wal::{
     decode_wal_record, read_page, wal_slot_offset, DirectWal, PAGE_SIZE, WAL_NEXT_HOP_NONE,
@@ -17,6 +16,7 @@ use esp_storage::FlashStorage;
 use log::{info, warn};
 
 const STRESS_KEY: [u8; 32] = [0x42; 32];
+const STRESS_GRAPH_NODES: usize = 2;
 
 #[allow(clippy::large_stack_frames)]
 pub fn run_hardware_stress_suite(
@@ -32,9 +32,8 @@ pub fn run_hardware_stress_suite(
     info!("[STRESS] INICIANDO SUITE DE ESTRES EN SILICIO FISICO");
     info!("==========================================================");
 
-    let mut router = CgrIntervalTree::<8>::new();
+    let mut graph = ContactGraph::<8, STRESS_GRAPH_NODES>::new();
     let mut outbound = OutboundBundleQueue::<16, 128>::new();
-    let mut slot = ReassemblySlot::<128>::new();
     let mut wal = DirectWal::<1>::new();
     let metrics = SystemMetrics::new();
 
@@ -46,12 +45,21 @@ pub fn run_hardware_stress_suite(
 
     for _ in 0..100 {
         let t0 = Instant::now();
-        let decision = IngestionPipeline::ingest_and_route_with_security::<8, 16, 128, 128, 1>(
+        let decision = IngestionPipeline::ingest_and_route_cgr::<
+            8,
+            STRESS_GRAPH_NODES,
+            16,
+            128,
+            1,
+            1,
+        >(
             signed_bundle,
             1_000,
-            &router,
+            &graph,
+            super::LOCAL_NODE,
+            super::DEFAULT_NEXT_HOP,
             &mut outbound,
-            Some(&mut slot),
+            None,
             Some(&mut wal),
             Some(&metrics),
             Some(verifier),
@@ -79,17 +87,32 @@ pub fn run_hardware_stress_suite(
     // TEST 2: Presion sobre la cola estatica de bundles completos (ruta a nodo 42).
     // Solo los primeros 16 bundles caben; el resto debe contabilizarse como
     // backpressure (contador de drops del pipeline + WAL lleno).
-    let _ = router.insert(ContactInterval::new(0, 86_400, 42));
+    let _ = graph.insert_contact(Contact::new(
+        super::LOCAL_NODE,
+        super::DEFAULT_NEXT_HOP,
+        0,
+        86_400,
+        0,
+    ));
     let mut ok_fwd = 0usize;
     let mut backpressure = 0usize;
     let drops_before = metrics.snapshot().packets_dropped;
     for _ in 0..32 {
-        match IngestionPipeline::ingest_and_route_with_security::<8, 16, 128, 128, 1>(
+        match IngestionPipeline::ingest_and_route_cgr::<
+            8,
+            STRESS_GRAPH_NODES,
+            16,
+            128,
+            1,
+            1,
+        >(
             signed_bundle,
             1_000,
-            &router,
+            &graph,
+            super::LOCAL_NODE,
+            super::DEFAULT_NEXT_HOP,
             &mut outbound,
-            Some(&mut slot),
+            None,
             Some(&mut wal),
             Some(&metrics),
             Some(verifier),
@@ -138,12 +161,21 @@ pub fn run_hardware_stress_suite(
     let mut fuzz_outbound = OutboundBundleQueue::<16, 128>::new();
     for i in 0..50usize {
         broken[i % copy_len] ^= 0xFF;
-        let res = IngestionPipeline::ingest_and_route_with_security::<8, 16, 128, 128, 1>(
+        let res = IngestionPipeline::ingest_and_route_cgr::<
+            8,
+            STRESS_GRAPH_NODES,
+            16,
+            128,
+            1,
+            1,
+        >(
             &broken[..copy_len],
             1_000,
-            &router,
+            &graph,
+            super::LOCAL_NODE,
+            super::DEFAULT_NEXT_HOP,
             &mut fuzz_outbound,
-            Some(&mut slot),
+            None,
             Some(&mut wal_fuzz),
             Some(&metrics),
             Some(verifier),
@@ -163,19 +195,28 @@ pub fn run_hardware_stress_suite(
     // TEST 4: Erase + write + read-back + magic/seq/CRC32C del SECTOR recien
     // escrito, rotando por el anillo WAL. No basta con que "algun" page del
     // anillo sea valido: se valida exactamente el slot target de cada vuelta.
-    let empty_router = CgrIntervalTree::<8>::new();
+    let empty_graph = ContactGraph::<8, STRESS_GRAPH_NODES>::new();
     let mut wal_flash = DirectWal::<1>::new();
     let mut flash_sum_us = 0u64;
     let mut flash_max_us = 0u64;
     let mut verified_ok = 0usize;
 
     for iteration in 0..10 {
-        let decision = IngestionPipeline::ingest_and_route_with_security::<8, 16, 128, 128, 1>(
+        let decision = IngestionPipeline::ingest_and_route_cgr::<
+            8,
+            STRESS_GRAPH_NODES,
+            16,
+            128,
+            1,
+            1,
+        >(
             signed_bundle,
             1_000,
-            &empty_router,
+            &empty_graph,
+            super::LOCAL_NODE,
+            super::DEFAULT_NEXT_HOP,
             &mut outbound,
-            Some(&mut slot),
+            None,
             Some(&mut wal_flash),
             None,
             Some(verifier),
@@ -288,15 +329,16 @@ pub fn run_hardware_stress_suite(
 
     let required = BibVerifier::required(STRESS_KEY);
     let mut signed_outbound = OutboundBundleQueue::<8, 128>::new();
-    let mut slot6 = ReassemblySlot::<128>::new();
     let mut w = DirectWal::<1>::new();
     let signed_ok = !matches!(
-        IngestionPipeline::ingest_and_route_with_security::<8, 8, 128, 128, 1>(
+        IngestionPipeline::ingest_and_route_cgr::<8, STRESS_GRAPH_NODES, 8, 128, 1, 1>(
             signed_bundle,
             1_000,
-            &router,
+            &graph,
+            super::LOCAL_NODE,
+            super::DEFAULT_NEXT_HOP,
             &mut signed_outbound,
-            Some(&mut slot6),
+            None,
             Some(&mut w),
             None,
             Some(&required),
@@ -315,12 +357,14 @@ pub fn run_hardware_stress_suite(
     let mut tampered_outbound = OutboundBundleQueue::<8, 128>::new();
     let mut w2 = DirectWal::<1>::new();
     let tamper_rejected = matches!(
-        IngestionPipeline::ingest_and_route_with_security::<8, 8, 128, 128, 1>(
+        IngestionPipeline::ingest_and_route_cgr::<8, STRESS_GRAPH_NODES, 8, 128, 1, 1>(
             &tampered[..tamper_len],
             1_000,
-            &router,
+            &graph,
+            super::LOCAL_NODE,
+            super::DEFAULT_NEXT_HOP,
             &mut tampered_outbound,
-            Some(&mut slot6),
+            None,
             Some(&mut w2),
             None,
             Some(&required),

@@ -1,8 +1,9 @@
 # dtn-esp32-node — Nodo BPv7 DTN sobre ESP32-WROOM-32
 
 Firmware `no_std` / cero `alloc` para ESP32-WROOM-32 (Xtensa LX6 @ 240 MHz)
-que integra el motor [`../dtn-core`](../dtn-core) (RFC 9171, RFC 9172 ASB y
-RFC 9173 BIB-HMAC-SHA2) con `esp-hal` 1.2, `esp-storage` 0.10 y UART2. Todo el
+que integra el motor [`../dtn-core`](../dtn-core) (RFC 9171, RFC 9172 ASB,
+RFC 9173 BIB-HMAC-SHA2 y BCB-AES-GCM) con `esp-hal` 1.2, `esp-storage` 0.10 y
+UART2. Todo el
 estado del nodo vive en buffers estáticos: no hay heap, no hay RTOS y no hay
 timers de sistema.
 
@@ -14,24 +15,30 @@ flowchart LR
     ARQ --> COBS[COBS 0x00<br/>SerialFraming]
     COBS --> BIB{BPSec BIB-HMAC-SHA2<br/>RFC 9172 ASB / RFC 9173 §3.7<br/>Scope Flags = 1}
     BIB -->|invalido| DROP[Descartado<br/>antes de encolar]
-    BIB -->|valido| P[IngestionPipeline<br/>RFC 9171]
-    P --> PLAN[Contact Plan Scheduler<br/>Interval Selector]
-    PLAN -->|con contacto| Q[OutboundBundleQueue 16x256 B<br/>pending -> persisted -> visible al TX]
-    PLAN -->|sin contacto / cola llena| WAL[DirectWal<br/>WalEnvelope 28 B + bundle + CRC32C]
+    BIB -->|valido| BCB{BCB-AES-GCM<br/>RFC 9173 §4 / A128GCM<br/>verify_bib_then_decrypt}
+    BCB -->|tag invalido| DROP
+    BCB -->|fragmento| ADU[AduReassembler<br/>ADU multi-fragmento / plaintext]
+    ADU -->|incompleto| RAM[RAM: PendingReassembly]
+    ADU -->|completo| LOCAL[StoreLocal<br/>entrega local, nunca bundle suelto]
+    BCB -->|bundle completo| CGR[ContactGraph CGR<br/>multi-salto + EAT]
+    CGR -->|con contacto| Q[OutboundBundleQueue 16x256 B<br/>pending -> persisted -> visible al TX]
+    CGR -->|sin contacto / cola llena| WAL[DirectWal<br/>WalEnvelope 28 B + bundle + CRC32C]
     Q --> WAL
     WAL --> FLASH[NOR Flash anillo 16 sectores<br/>0x300000..0x30FFFF]
     FLASH --> REC[scan_wal_ring<br/>Crash-Recovery al arranque]
     REC -->|Pending con ruta persistida| Q
-    REC -->|PendingRoute: re-evaluar plan, sin next_hop inventado| PLAN
+    REC -->|PendingRoute: re-evaluar CGR, sin next_hop inventado| CGR
     FLASH -->|ACK solo tras read-back verificado| ARQ
     ARQ -->|Ack del siguiente salto| TOMB[Tombstone Delivered compacto<br/>28 B con bundle_uid de 128 bit]
     TOMB -->|pop() despues de sellar| Q
 ```
 
-Los fragmentos pendientes de reensamblado viven solo en RAM (`ReassemblySlot`)
-y **nunca** se escriben como bundles encaminables en el WAL. Tras agotar los
-reintentos de un enlace se aplica el backoff y se usa `reset_transport()`,
-que preserva `seq` y `expected_seq`, en lugar de un reinicio de sesión.
+Los fragmentos pendientes de reensamblado viven solo en RAM
+(`AduReassembler`) y **nunca** se escriben como bundles encaminables en el WAL.
+El ADU completo se entrega en memoria (`StoreLocal`); no se reenvía el último
+fragmento como si fuera un bundle. Tras agotar los reintentos de un enlace se
+aplica el backoff y se usa `reset_transport()`, que preserva `seq` y
+`expected_seq`, en lugar de un reinicio de sesión.
 
 ### 1. Wear-leveling circular en SPI Flash NOR (64 KB)
 
@@ -109,7 +116,7 @@ Cabecera ligera de enlace dentro de cada frame COBS:
 * RX/TX: `ReliableSerialCla<256, 288, 256>` — COBS con delimitador `0x00`,
   GPIO16 RX / GPIO17 TX a 115200 bps.
 
-### 3. BPSec BIB-HMAC-SHA2 (RFC 9172 / RFC 9173) antes de encolar
+### 3. BPSec BIB-HMAC-SHA2 + BCB-AES-GCM (RFC 9172 / RFC 9173) antes de encolar
 
 * Bloque de extensión canónico tipo **11**, insertado **antes** del payload para
   conservar la regla RFC 9171 de que el payload es el último bloque canónico.
@@ -131,13 +138,25 @@ Cabecera ligera de enlace dentro de cada frame COBS:
 * El firmware usa **por defecto** un verificador *opportunistic* (acepta bundles
   herederos sin BIB pero verifica cualquier BIB presente); el modo `required`
   está disponible y se ejercita en la suite de estrés.
+* **BCB-AES-GCM (RFC 9173 §4):** bloque de extensión tipo 12 con
+  `verify_bib_then_decrypt()`. El perfil del firmware usa A128GCM, IV de 12 B,
+  tag de 16 B y `AAD_SCOPE_PAYLOAD_ONLY = 0x00`. La fuente cifra primero y firma
+  después; el acceptor verifica el BIB sobre el ciphertext y solo entonces
+  desencripta. El auto-test de arranque genera la cadena completa y registra
+  `[BPSec] Cadena BIB->BCB A128GCM verificada en silicio`.
+* Las claves y el IV son **credenciales de demostración** (`DEMO_KEY`,
+  `DEMO_BCB_KEY`, `DEMO_BCB_IV`). No hay KMS ni rotación: un despliegue real debe
+  aprovisionarlas por política local y garantizar que un IV nunca se reutiliza
+  con la misma clave. El CRC32C del WAL sigue siendo solo integridad de Flash.
 
-### 4. Reenvío de bundles completos y recuperación
+### 4. Reenvío de bundles completos, ADU y recuperación
 
-* `IngestionPipeline` devuelve el `next_hop` del *Contact Plan Scheduler /
-  Interval Selector* y encola el **bundle BPv7 completo** en
-  `OutboundBundleQueue<16, 256>` con el frame
-  `[next_hop: u64 LE | len: u16 LE | raw_bundle_bytes]`.
+* Para bundles completos, `IngestionPipeline::ingest_and_route_cgr()` calcula
+  el primer salto con `ContactGraph` (CGR multi-salto con EAT) y encola el
+  **bundle BPv7 completo** en `OutboundBundleQueue<16, 256>` con el frame
+  `[next_hop: u64 LE | len: u16 LE | raw_bundle_bytes]`. El plan actual tiene un
+  solo contacto (`1 -> 42`) porque solo hay una placa; el algoritmo es el mismo
+  que admite varios saltos y contactos futuros.
 * La inserción es **transaccional**: `enqueue()` crea la entrada como `pending`,
   invisible para `front_parts()`. Solo `mark_last_persisted()`, invocado tras
   `persist_ready_pages()` con read-back verificado, la hace visible al TX. Si la
@@ -154,18 +173,23 @@ Cabecera ligera de enlace dentro de cada frame COBS:
   frente permanece en la cola durante `AwaitingAck`; el `pop()` solo ocurre
   cuando llega el `Ack` del siguiente salto **y** se ha sellado y verificado un
   tombstone `Delivered` con el mismo `bundle_uid` de 128 bits.
-* Al arrancar, `scan_wal_ring()` filtra los bundles ya entregados por UID y
-  reinyecta los `Pending` con el `next_hop` original del envelope. Los
-  `PendingRoute` vuelven a consultar el plan de contactos; si no hay contacto
+* Al arrancar, `scan_forwarding_wal_ring()` filtra los bundles ya entregados por
+  UID y reinyecta los `Pending` con el `next_hop` original del envelope. Los
+  `PendingRoute` vuelven a consultar el `ContactGraph`; si no hay contacto
   siguen persistidos y fuera de la cola, sin un salto inventado. Los registros
-  herederos sin envelope se tratan como `PendingRoute` y los fragmentos se
-  omiten. Así un bundle persistido antes de un corte vuelve a salir por el
-  enlace sin duplicar los que ya fueron acknowledged.
-* `PendingReassembly` solo vive en `ReassemblySlot` (RAM): no se escribe como
-  bundle encaminable en el WAL. El reensamblado es **experimental** y no
-  reconstruye el ADU multi-fragmento end-to-end.
-* El plan de contactos actual hace selección EAT de un salto. El CGR multi-salto
-  completo (grafo, rutas alternativas y contactos futuros) es trabajo futuro.
+  herederos sin envelope se descartan y los fragmentos se omiten. Así un bundle
+  persistido antes de un corte vuelve a salir por el enlace sin duplicar los que
+  ya fueron acknowledged.
+* Para fragmentos, el firmware valida RFC 9171, ejecuta `verify_bib_then_decrypt`
+  y alimenta `AduReassembler::ingest_payload()` con el payload en claro. Los
+  solapamientos se fusionan y el orden puede ser arbitrario. Un fragmento
+  suelto devuelve `PendingReassembly` y vive **solo en RAM**; el ADU completo
+  devuelve `StoreLocal` y se entrega desde `adu_buf` sin entrar en la cola ni en
+  el WAL. Este diseño evita el error anterior de reenviar el último fragmento
+  como un bundle independiente.
+* Con una sola placa no hay cadena física multi-salto: `ContactGraph` está
+  integrado en el firmware, pero demostrar rutas de 2+ saltos requiere 3 ESP32
+  (o radios SX1262) y se lista como gate pendiente más abajo.
 
 ### Presupuesto de memoria
 
@@ -179,10 +203,11 @@ locales en `main()` y por tanto son **buffers temporales en stack**, no
 | WAL RAM (`DirectWal<1>`) | 4096 B | stack de `main()` |
 | `OutboundBundleQueue<16, 256>` | ~4.2 KB (16 x 256 B + headers + flags) | stack de `main()` |
 | COBS RX + RX decodificado + TX + `rx_buf` | 256 + 256 + 288 + 256 B | stack de `main()` / CLA |
-| UIDs entregados (16 x 16 B), plan de contactos, reensamblado, adjuntos BIB | < 1 KB | stack de `main()` |
+| UIDs entregados (16 x 16 B), `ContactGraph`, tabla ADU (2 x 256 B + rangos) | ~1 KB | stack de `main()` |
+| Buffers BPSec (bundle firmado/cifrado/firmado-cifrado/plaintext/ADU) | 256 + 256 + 256 + 256 + 256 B | stack de `main()` |
 | Heap (`alloc`) | **0 B** | no se enlaza `alloc` |
 | Arrays grandes en `.bss` / `.data` | **0 B** | no se declaran `static` de este tamaño |
-| **Pico típico de SRAM (stack + estática)** | **~18.5 KB** | 520 KB disponibles |
+| **Pico estimado de SRAM (stack + estática)** | **~20.5 KB** | estimación estática tras BCB+ADU; la medición histórica era ~18.5 KB y debe repetirse en silicio |
 
 ## Métricas reales en silicio (ESP32-WROOM-32 rev v3.1, 240 MHz)
 
@@ -199,15 +224,17 @@ locales en `main()` y por tanto son **buffers temporales en stack**, no
 > Las cifras de la tabla son mediciones tomadas en silicio sobre la revisión
 > v3.1 con el BIB RFC 9173 y el ACK condicionado a read-back. Las filas de
 > *Pull-the-Plug* y *soak* proceden de una revisión anterior y se conservan como
-> evidencia histórica, no como resultado de esta compilación. Las cifras son
-> observaciones de banco, no una certificación aeroespacial. El anillo de 16
-> sectores distribuye el desgaste sin copiar 4096 B adicionales.
+> evidencia histórica, no como resultado de esta compilación. Tras migrar a
+> BCB+ADU+CGR el ELF de release con debuginfo ocupa ~3.0 MB; el tamaño de la
+> imagen flasheada y la latencia real **deben volver a medirse** en la placa.
+> Estas cifras son observaciones de banco, no una certificación aeroespacial.
+> El anillo de 16 sectores distribuye el desgaste sin copiar 4096 B adicionales.
 
 ### Suite de estrés (`--features stress-test`)
 
 | Prueba | Qué valida |
 | :--- | :--- |
-| 1/7 Pipeline 100x + BPSec | Latencia min/avg/max con BIB RFC 9173 verificado |
+| 1/7 Pipeline 100x + CGR + BPSec | Latencia min/avg/max con ruta `ContactGraph` y BIB RFC 9173 verificado |
 | 2/7 Cola estática / backpressure | 32 envíos con contacto activo: entradas `pending -> persisted`, 16 bundles completos hacia nodo 42, el resto contabilizado como presión/drop |
 | 3/7 Fuzzing CBOR/BPSec | 50 mutaciones rechazadas limpiamente |
 | 4/7 Wear-leveling 10x | Erase+write+read-back del **sector recién escrito**: envelope, magic, secuencia y CRC32C validados con `scan_pages` |
@@ -215,11 +242,39 @@ locales en `main()` y por tanto son **buffers temporales en stack**, no
 | 6/7 ARQ + BPSec BIB | Stop-and-Wait con ACK solo tras `commit_rx_ack()`, firma aceptada, alteración rechazada |
 | 7/7 ARQ físico end-to-end | Sobre el loopback UART2 con jumper: `Data -> commit -> ACK -> Idle`, sin ACK automático |
 
+La cadena BIB→BCB y el reensamblado ADU se comprueban en el auto-test de arranque
+(`[BPSec] Cadena BIB->BCB...`, `[ADU] ...`), no dentro de estas 7 pruebas.
+
+## Lo que NO se puede demostrar con el hardware actual (1× ESP32)
+
+Con una sola placa y sin radios ni bancos ambientales, lo siguiente queda
+**abiertamente pendiente** aunque el código compile y los tests en host pasen:
+
+- **Topología física de 3+ nodos.** `emu/testbed_topology.sh` es una simulación
+  UDP de 3 procesos en el host, **no** una cadena de forwarding entre ESP32.
+- **Rutas multi-salto reales y LoRa SX1262.** `ContactGraph` ya está en el
+  firmware, pero el plan cargado tiene un solo contacto (`1 -> 42`); no hay
+  radios SX1262 ni segundos/terceros nodos.
+- **Interoperabilidad binaria** con `dtn7-rs` / `ION-DTN`: no hay binarios
+  instalados ni tramas capturadas de otra pila DTN.
+- **Métricas definitivas posteriores a la migración:** consumo, SRAM pico,
+  latencia BCB/ADU/CGR y tamaño de imagen flasheada requieren flashear y
+  monitorizar esta revisión; las cifras de arriba son históricas.
+- **Gestión real de claves.** Las claves/IV del firmware son de demostración;
+  no hay KMS, rotación ni aprovisionamiento seguro.
+- **Resiliencia a nivel espacial:** watchdog/FDIR, boot A/B, FRAM/ECC, SEU y
+  TVAC (-40/+85 °C, vacío) no existen en la placa.
+- **Entorno de vuelo:** globo estratosférico/CubeSat, carga dinámica de planes
+  desde TLE, calificación ECSS/NASA, EMC/EMI y *flight heritage*.
+
+Ver la trazabilidad completa en
+[`../dtn-core/docs/TRL_EVIDENCE_PLAN.md`](../dtn-core/docs/TRL_EVIDENCE_PLAN.md).
+
 ## Comparativa con otras implementaciones DTN
 
-| Implementación | Lenguaje | Destino | Heap | BPv7 | BPSec BIB | CLA principales | Huella / latencia (*) |
+| Implementación | Lenguaje | Destino | Heap | BPv7 | BPSec BIB / BCB | CLA principales | Huella / latencia (*) |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **dtn-esp32-node (este proyecto)** | Rust `no_std` | ESP32-WROOM-32 (Xtensa) | **0 B** | Sí (bundle completo, cola transaccional) | Sí (RFC 9173 BIB-HMAC-SHA2, Scope Flags = 1) | UART2/COBS + ARQ con ACK durable, `reset_transport()` y tombstone `Delivered` de 28 B | **139,312 B** (1.67% de partición) binario, **~18.5 KB SRAM** pico, 165–173 us pipeline (ver arriba) |
+| **dtn-esp32-node (este proyecto)** | Rust `no_std` | ESP32-WROOM-32 (Xtensa) | **0 B** | Sí (bundle completo, cola transaccional) | Sí (RFC 9173 BIB-HMAC-SHA2 Scope 1 + BCB-A128GCM) | UART2/COBS + ARQ con ACK durable, `reset_transport()` y tombstone `Delivered` de 28 B | Histórico: **139,312 B**, ~18.5 KB SRAM, 165–173 us; tras la migración: ELF ~3.0 MB con debuginfo y SRAM/latencia pendientes de medir |
 | ION-DTN | C | Linux / RTOS | Sí | Sí (completo) | Sí | UDP, TCP, LTP, BP over multiple CLA | Orden de MB de RAM; latencia dependiente de SO |
 | µD3TN | C | Linux embebido / MCU | Sí (pequeño) | Sí | Sí (BIB) | UDP, TCP, serial (dtn) | Decenas de KB a cientos de KB |
 | dtn7-rs | Rust (`std`/async) | Linux / servidor | Sí | Sí | Sí (BIB/BCS) | TCP, UDP, WebSockets | Orden de MB; latencia de red dominante |
@@ -236,7 +291,7 @@ cero asignaciones, persistencia con OCR y enlace serial confiable sin RTOS.
 cargo +esp check --release --bin dtn-esp32-node
 cargo +esp check --release --bin dtn-esp32-node --features stress-test
 
-# Motor base en host (109 tests unitarios + 2 integración + 13 doctests).
+# Motor base en host (121 tests unitarios + 7 integración + 15 doctests).
 # IMPORTANTE: ejecutarlo desde dtn-core, no desde aquí: Cargo toma la toolchain
 # y el target del directorio actual, y el config de este repo apunta a
 # xtensa-esp32-none-elf (build-std=core), donde las dependencias de test de
@@ -251,20 +306,25 @@ cargo +esp clippy --release --bin dtn-esp32-node --features stress-test
 cargo +esp run --release --bin dtn-esp32-node
 ```
 
-> Estado verificado en esta revisión: los cuatro comandos obligatorios
-> (`cargo test` en `dtn-core`, los dos `cargo +esp check` y el `cargo +esp
-> clippy` sin estrés) terminan con **0 errores y 0 warnings**. El `clippy`
-> opcional con `--features stress-test` también está limpio.
+> Estado verificado en esta revisión: `cargo test --all-targets` en `dtn-core`
+> (121 unitarios + 7 integración) y los dos `cargo +esp check/build` terminan con
+> **0 errores y 0 warnings**. Los dos `cargo +esp clippy` están limpios. El
+> firmware aún **no se ha flasheado ni medido** después de esta migración.
 
 Para los tests 5/7 y 7/7 conecta un jumper entre GPIO17 (TX) y GPIO16 (RX); sin
 él se marcan `SKIPPED` y el resto de la suite continúa.
 
 ## Hoja de ruta de madurez tecnológica (TRL 4 -> TRL 9)
 
-Estado actual: **TRL 4** (motor `no_std`, persistencia transaccional y enlace confiable validados en silicio real sobre ESP32-WROOM-32).
+Estado actual: **TRL 4 validado en silicio (evidencia histórica) + TRL 5 de
+software ahora migrado al firmware** (`AduReassembler`, `ContactGraph`, BIB+BCB).
+El **cierre formal de TRL 5 sigue abierto**: requiere 3+ ESP32 físicos, radios e
+interoperabilidad binaria; ver
+[`../dtn-core/docs/TRL_EVIDENCE_PLAN.md`](../dtn-core/docs/TRL_EVIDENCE_PLAN.md).
 
-- [x] **TRL 4 — Validación de componentes en laboratorio:** Parser BPv7 (RFC 9171), BPSec BIB-HMAC-SHA2 (RFC 9172/9173), anillo WAL de 16 sectores con *read-back*, Stop-and-Wait ARQ sobre COBS y pruebas en hardware (`139,312 B`, `752 us`).
-- [ ] **TRL 5 — Subsistema integrado en entorno relevante:** Topología multi-nodo física (3+ nodos por UART2 / LoRa SX1262), interoperabilidad binaria con `dtn7-rs`/`ION-DTN`, reensamblado multi-fragmento end-to-end, CGR multi-salto y confidencialidad BPSec (BCB-AES-GCM).
+- [x] **TRL 4 — Validación de componentes en laboratorio:** Parser BPv7 (RFC 9171), BPSec BIB-HMAC-SHA2 (RFC 9172/9173), anillo WAL de 16 sectores con *read-back*, Stop-and-Wait ARQ sobre COBS y pruebas en hardware (`139,312 B`, `752 us`, mediciones históricas).
+- [x] **TRL 5 (software, motor + firmware) — Subsistema integrado:** ADU multi-fragmento end-to-end, CGR multi-salto, BCB-AES-GCM con KAT RFC 9173 A.2, BIB→BCB, store-and-forward 3 nodos en host y replay de WAL. El firmware ya compila y enlaza con `AduReassembler` y `ContactGraph`.
+- [ ] **TRL 5 (cierre formal) — Entorno relevante:** Demostrar topología **física** de 3+ ESP32 por UART2 (o SX1262 si se adquiere), flashear/medir esta revisión e interoperar con `dtn7-rs`/`ION-DTN`. Gate abierto: una sola placa, sin radios ni binarios de interop.
 - [ ] **TRL 6 — Prototipo demostrado en entorno relevante:** Portabilidad a MCU con ECC/FRAM o RISC-V tolerante a radiación (NOEL-V/LEON3), Watchdog/FDIR con particiones A/B, pruebas térmicas/vacío (TVAC) e inyección de fallos SEU en memoria.
 - [ ] **TRL 7 — Demostración de prototipo en entorno espacial:** Integración en plataforma CubeSat/PocketQube o globo estratosférico (`> 30 km`) con carga dinámica de planes de contacto desde TLE orbitales.
 - [ ] **TRL 8 — Sistema calificado para vuelo:** Cierre de calificación (ECSS-E-ST-40C / NASA-STD-8739.8), ensayos EMC/EMI con radio espacial definitiva y pruebas *End-to-End* en FlatSat/Flight Model.
